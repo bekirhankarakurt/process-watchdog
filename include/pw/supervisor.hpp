@@ -4,6 +4,7 @@
 
 #include "pw/config.hpp"
 
+#include <functional>
 #include <memory>
 #include <string_view>
 
@@ -21,16 +22,21 @@ enum class ServiceState {
 
 [[nodiscard]] std::string_view to_string(ServiceState state) noexcept;
 
+/// Produces the configuration to switch to when a reload is requested.
+/// May throw; the active configuration then stays in place.
+using ConfigLoader = std::function<WatchdogConfig()>;
+
 /// Single-threaded epoll supervisor.
 ///
-/// Signals (SIGCHLD, SIGTERM, SIGINT) are consumed through a signalfd; child
+/// Signals (SIGCHLD, SIGTERM, SIGINT, SIGHUP) are consumed through a signalfd; child
 /// output, heartbeats and control requests are multiplexed on the same epoll
 /// instance, and timers are derived from the nearest service deadline.
 class Supervisor {
 public:
-    /// Binds sockets and opens log files.
+    /// Binds sockets and opens log files. Without a @p loader, SIGHUP and the
+    /// `reload` request are rejected.
     /// @throws std::exception if any resource cannot be set up.
-    explicit Supervisor(WatchdogConfig config);
+    explicit Supervisor(WatchdogConfig config, ConfigLoader loader = {});
     ~Supervisor();
 
     Supervisor(const Supervisor&) = delete;

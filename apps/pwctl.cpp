@@ -29,6 +29,7 @@ Commands:
   start SERVICE|all       start a stopped, exited or failed service
   stop SERVICE|all        stop a service (stop signal, then SIGKILL)
   restart SERVICE|all     stop and start again, resetting the restart counter
+  reload                  re-read the configuration file and apply changes
   shutdown                stop all services and terminate pwatchd
   beat [SERVICE]          send one heartbeat (inside a supervised service)
 

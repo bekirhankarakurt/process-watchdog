@@ -34,7 +34,10 @@ set(PW_INTEGRATION_SCENARIOS
     missing_binary_fails
     shutdown_stops_children
     pwctl_cli
-    status_export)
+    status_export
+    reload_applies_changes
+    reload_rejects_bad_configuration
+    reload_while_stopping)
 
 foreach(scenario IN LISTS PW_INTEGRATION_SCENARIOS)
     add_test(NAME integration.${scenario}

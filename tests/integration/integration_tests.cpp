@@ -114,18 +114,12 @@ std::pair<pw::ExitStatus, std::string> run_capture(const std::vector<std::string
 /// A pwatchd instance running in its own temporary directory.
 class Watchdog {
 public:
-    explicit Watchdog(std::string services, const std::string& extra_watchdog = "")
+    explicit Watchdog(const std::string& services, const std::string& extra_watchdog = "")
     {
         std::string pattern = "/tmp/pw-it-XXXXXX";
         CHECK(::mkdtemp(pattern.data()) != nullptr);
         dir_ = pattern;
-        replace_all(services, "{crasher}", binaries().crasher);
-        replace_all(services, "{pwctl}", binaries().pwctl);
-        replace_all(services, "{dir}", dir_.string());
-        std::ofstream(dir_ / "watchdog.ini") << "[watchdog]\ncontrol_socket = ctl.sock\nheartbeat_socket = hb.sock\n"
-                                             << "log_dir = logs\nlog_level = debug\n"
-                                             << extra_watchdog << "\n"
-                                             << services;
+        write_config(services, extra_watchdog);
 
         const pw::UniqueFd out{::open((dir_ / "pwatchd.out").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644)};
         pw::SpawnSpec spec;
@@ -164,6 +158,20 @@ public:
     Watchdog& operator=(const Watchdog&) = delete;
     Watchdog(Watchdog&&) = delete;
     Watchdog& operator=(Watchdog&&) = delete;
+
+    /// Replaces the configuration file; pwatchd only notices on a reload.
+    void write_config(std::string services, const std::string& extra_watchdog = "") const
+    {
+        replace_all(services, "{crasher}", binaries().crasher);
+        replace_all(services, "{pwctl}", binaries().pwctl);
+        replace_all(services, "{dir}", dir_.string());
+        std::ofstream(dir_ / "watchdog.ini") << "[watchdog]\ncontrol_socket = ctl.sock\nheartbeat_socket = hb.sock\n"
+                                             << "log_dir = logs\nlog_level = debug\n"
+                                             << extra_watchdog << "\n"
+                                             << services;
+    }
+
+    void send_signal(int signal_number) const { CHECK_EQ(::kill(pid_, signal_number), 0); }
 
     [[nodiscard]] pw::ControlResponse request(const std::string& line) const
     {
@@ -585,6 +593,145 @@ autostart = false
     CHECK_EQ(run_capture({binaries().pwctl, "-s", socket, "-o", target.string(), "list"}).first.value, 2);
     const std::string unwritable = (watchdog.dir() / "missing" / "out.json").string();
     CHECK_EQ(run_capture({binaries().pwctl, "-s", socket, "-o", unwritable, "export", "json"}).first.value, 4);
+}
+
+TEST_CASE(reload_applies_changes)
+{
+    const std::string keep = R"(
+[service:keep]
+command = /bin/sh -c 'while true; do echo tick; {pwctl} beat; sleep 0.05; done'
+heartbeat_timeout = 2s
+)";
+    // "drop" comes first so that removing it shifts the position of every other service.
+    const Watchdog watchdog(R"(
+[service:drop]
+command = {crasher} pidfile:{dir}/drop.pid hang
+
+[service:change]
+command = {crasher} print:old hang
+
+[service:broken]
+command = {crasher} exit:1
+max_restarts = 0
+
+[service:idle]
+command = {crasher} hang
+autostart = false
+)" + keep);
+    const fs::path drop_file = watchdog.dir() / "drop.pid";
+    CHECK(wait_until([&] { return fs::exists(drop_file) && fs::file_size(drop_file) > 0; }, 5s));
+    const int drop_pid = to_int(read_file(drop_file));
+    watchdog.expect_state("broken", "failed", 5s);
+    CHECK(wait_until([&] { return contains(watchdog.service_log("keep"), "tick"); }, 5s));
+    const std::string keep_pid = watchdog.field("keep", "pid");
+    const std::string change_pid = watchdog.field("change", "pid");
+
+    watchdog.write_config(R"(
+[service:change]
+command = {crasher} print:new hang
+
+[service:broken]
+command = {crasher} hang
+
+[service:idle]
+command = {crasher} print:changed hang
+
+[service:fresh]
+command = {crasher} print:hello hang
+
+[service:manual]
+command = {crasher} hang
+autostart = false
+)" + keep);
+    watchdog.send_signal(SIGHUP);
+
+    CHECK(wait_until([&] { return !watchdog.request("status drop").ok; }, 5s));
+    CHECK(::kill(drop_pid, 0) != 0);
+    CHECK(wait_until([&] { return contains(watchdog.service_log("change"), "new"); }, 5s));
+    watchdog.expect_state("change", "running", 5s);
+    CHECK(watchdog.field("change", "pid") != change_pid);
+    watchdog.expect_state("broken", "running", 5s);
+    CHECK(wait_until([&] { return contains(watchdog.service_log("fresh"), "hello"); }, 5s));
+    CHECK_EQ(watchdog.field("idle", "state"), "stopped");
+    CHECK_EQ(watchdog.field("manual", "state"), "stopped");
+    CHECK_EQ(watchdog.request("list").body.size(), 6U);
+
+    const std::size_t ticks = count_occurrences(watchdog.service_log("keep"), "tick");
+    CHECK(wait_until([&] { return count_occurrences(watchdog.service_log("keep"), "tick") > ticks + 3; }, 5s));
+    CHECK_EQ(watchdog.field("keep", "pid"), keep_pid);
+
+    const auto [status, output] = run_capture({binaries().pwctl, "-s", watchdog.socket().string(), "reload"});
+    CHECK(status.success());
+    CHECK(contains(output, "reloaded: 0 added, 0 changed, 0 removed, 6 unchanged"));
+}
+
+TEST_CASE(reload_rejects_bad_configuration)
+{
+    const std::string service = "[service:svc]\ncommand = {crasher} hang\n";
+    const Watchdog watchdog(service);
+    const std::string pid = watchdog.field("svc", "pid");
+    const auto expect_rejected = [&](const std::string& reason) {
+        const auto response = watchdog.request("reload");
+        CHECK(!response.ok);
+        if (!contains(response.message, reason)) {
+            throw pwtest::Failure("unexpected reason: " + response.message);
+        }
+        CHECK_EQ(watchdog.request("list").body.size(), 1U);
+        CHECK_EQ(watchdog.field("svc", "state"), "running");
+        CHECK_EQ(watchdog.field("svc", "pid"), pid);
+    };
+
+    watchdog.write_config("[service:svc]\ncommand = {crasher} exit:1\nbogus = 1\n[service:new]\ncommand = a\n");
+    expect_rejected("bogus");
+    watchdog.write_config("");
+    expect_rejected("no [service:NAME]");
+    watchdog.write_config(service, "heartbeat_udp = 127.0.0.1:9900\n");
+    expect_rejected("heartbeat_udp cannot change");
+    // The changed service is valid, but the log of the added one cannot be opened.
+    watchdog.write_config("[service:svc]\ncommand = {crasher} exit:1\n"
+                          "[service:new]\ncommand = {crasher} hang\nlog_file = watchdog.ini/new.log\n");
+    expect_rejected("reload rejected");
+    fs::remove(watchdog.dir() / "watchdog.ini");
+    expect_rejected("cannot read");
+    CHECK_EQ(run_capture({binaries().pwctl, "-s", watchdog.socket().string(), "reload"}).first.value, 1);
+
+    watchdog.write_config(service);
+    CHECK(!watchdog.request("reload svc").ok);
+    CHECK(watchdog.request("reload").ok);
+    CHECK_EQ(watchdog.field("svc", "pid"), pid);
+}
+
+TEST_CASE(reload_while_stopping)
+{
+    // SIGTERM is ignored, so each stop leaves a window of stop_timeout.
+    const std::string slow = "command = {crasher} ignore-term print:ready hang\nstop_timeout = 1500ms\n";
+    const std::string anchor = "[service:anchor]\ncommand = {crasher} hang\n";
+    const Watchdog watchdog(anchor + "[service:back]\n" + slow + "[service:held]\n" + slow);
+    CHECK(wait_until(
+        [&] {
+            return contains(watchdog.service_log("back"), "ready") && contains(watchdog.service_log("held"), "ready");
+        },
+        5s));
+
+    CHECK_EQ(watchdog.request("stop held").body.at(0), "held: stopping");
+    watchdog.write_config(anchor + "[service:held]\ncommand = {crasher} print:second hang\n");
+    CHECK(watchdog.request("reload").ok);
+    CHECK_EQ(watchdog.field("back", "state"), "stopping");
+    CHECK_EQ(watchdog.request("start back").body.at(0), "back: being removed");
+
+    // "back" returns before its old process is gone: the new one must wait for it.
+    watchdog.write_config(anchor + "[service:held]\ncommand = {crasher} print:second hang\n" +
+                          "[service:back]\ncommand = {crasher} print:returned hang\n");
+    const auto response = watchdog.request("reload");
+    CHECK(response.ok);
+    CHECK_EQ(response.body.at(0), "back: added, will start after stopping");
+    CHECK(wait_until([&] { return contains(watchdog.service_log("back"), "returned"); }, 5s));
+    watchdog.expect_state("back", "running", 5s);
+
+    // An operator stop survives the reload; the new definition is used on the next start.
+    watchdog.expect_state("held", "stopped", 5s);
+    CHECK_EQ(watchdog.request("start held").body.at(0), "held: started");
+    CHECK(wait_until([&] { return contains(watchdog.service_log("held"), "second"); }, 5s));
 }
 
 }  // namespace

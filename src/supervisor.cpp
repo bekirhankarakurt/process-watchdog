@@ -5,6 +5,7 @@
 #include "pw/heartbeat.hpp"
 #include "pw/logger.hpp"
 #include "pw/process.hpp"
+#include "pw/reload.hpp"
 #include "pw/restart.hpp"
 #include "pw/rotating_log.hpp"
 #include "pw/socket.hpp"
@@ -52,12 +53,12 @@ std::string_view to_string(ServiceState state) noexcept
 
 namespace {
 
-/// Identifies the origin of an epoll event; the low 32 bits hold an index.
+/// Identifies the origin of an epoll event; the low 32 bits hold a service id.
 enum class Source : std::uint32_t { Signal = 1, Control, HeartbeatUnix, HeartbeatUdp, Output };
 
-[[nodiscard]] std::uint64_t make_tag(Source source, std::size_t index) noexcept
+[[nodiscard]] std::uint64_t make_tag(Source source, std::uint32_t id) noexcept
 {
-    return (static_cast<std::uint64_t>(source) << 32U) | static_cast<std::uint64_t>(index);
+    return (static_cast<std::uint64_t>(source) << 32U) | static_cast<std::uint64_t>(id);
 }
 
 [[nodiscard]] std::system_error os_error(const std::string& what)
@@ -78,11 +79,12 @@ enum class AfterExit {
 };
 
 struct Service {
-    explicit Service(ServiceConfig config)
-        : cfg(std::move(config)), log(cfg.log), tracker(cfg.restart), heartbeat(cfg.heartbeat)
+    Service(ServiceConfig config, std::uint32_t service_id)
+        : id(service_id), cfg(std::move(config)), log(cfg.log), tracker(cfg.restart), heartbeat(cfg.heartbeat)
     {
     }
 
+    std::uint32_t id;  ///< Stable across reloads, unlike the position in the list.
     ServiceConfig cfg;
     RotatingLog log;
     RestartTracker tracker;
@@ -98,17 +100,19 @@ struct Service {
     bool heartbeat_kill{false};
     std::optional<std::string> last_exit;
     std::optional<ExitStatus> last_status;
+    std::optional<ServiceConfig> pending;  ///< Reloaded definition to adopt once the process is gone.
+    bool removing{false};                  ///< No longer configured; dropped once the process is gone.
 };
 
 }  // namespace
 
 class Supervisor::Impl {
 public:
-    explicit Impl(WatchdogConfig config) : config_(std::move(config))
+    Impl(WatchdogConfig config, ConfigLoader loader) : config_(std::move(config)), loader_(std::move(loader))
     {
         set_log_level(config_.log_level);
         for (const ServiceConfig& service : config_.services) {
-            services_.push_back(std::make_unique<Service>(service));
+            services_.push_back(std::make_unique<Service>(service, next_id_++));
         }
         setup_signals();
         epoll_ = UniqueFd{::epoll_create1(EPOLL_CLOEXEC)};
@@ -171,6 +175,7 @@ public:
                 dispatch(events.at(i));
             }
             handle_timers(Clock::now());
+            drop_removed();
         }
         log(LogLevel::Info, "all services stopped, exiting");
         return 0;
@@ -240,7 +245,7 @@ private:
     void dispatch(const epoll_event& event)
     {
         const auto source = static_cast<Source>(event.data.u64 >> 32U);
-        const auto index = static_cast<std::size_t>(event.data.u64 & 0xffffffffULL);
+        const auto id = static_cast<std::uint32_t>(event.data.u64 & 0xffffffffULL);
         switch (source) {
         case Source::Signal:
             handle_signals();
@@ -255,8 +260,8 @@ private:
             receive_heartbeats(heartbeat_udp_fd_.get());
             break;
         case Source::Output:
-            if (index < services_.size()) {
-                drain_output(*services_.at(index));
+            if (Service* const service = find_id(id)) {
+                drain_output(*service);
             }
             break;
         }
@@ -272,7 +277,8 @@ private:
             if (number == SIGCHLD) {
                 reap_children();
             } else if (number == SIGHUP) {
-                log(LogLevel::Info, "SIGHUP ignored (configuration reload is not supported)");
+                log(LogLevel::Info, "received SIGHUP, reloading configuration");
+                static_cast<void>(reload(Clock::now()));
             } else {
                 log(LogLevel::Info, "received " + signal_name(number) + ", shutting down");
                 begin_shutdown(Clock::now());
@@ -310,9 +316,13 @@ private:
         log(failed && service.after_exit == AfterExit::Evaluate ? LogLevel::Warning : LogLevel::Info,
             service.cfg.name + ": exited (" + description + ") after " + format_duration(uptime));
 
-        if (shutting_down_) {
+        if (shutting_down_ || service.removing) {
             service.state = ServiceState::Stopped;
             return;
+        }
+        if (service.pending) {
+            adopt(service, std::move(*service.pending));
+            service.pending.reset();
         }
         switch (std::exchange(service.after_exit, AfterExit::Evaluate)) {
         case AfterExit::Stop:
@@ -400,7 +410,7 @@ private:
             return;
         }
         service.output = std::move(read_end);
-        watch(service.output.get(), make_tag(Source::Output, index_of(service)));
+        watch(service.output.get(), make_tag(Source::Output, service.id));
         service.state = ServiceState::Running;
         service.heartbeat.arm(now);
         log(LogLevel::Info, service.cfg.name + ": started pid " + std::to_string(service.pid));
@@ -468,6 +478,131 @@ private:
                 begin_stop(service, AfterExit::Evaluate, now);
             }
         }
+    }
+
+    // ---- configuration reload ----------------------------------------------------
+
+    /// Switches to a freshly loaded configuration. Everything that can fail is
+    /// done before the first service is touched, so an error changes nothing.
+    [[nodiscard]] ControlResponse reload(TimePoint now)
+    {
+        if (shutting_down_) {
+            return {false, "watchdog is shutting down", {}};
+        }
+        if (!loader_) {
+            return {false, "reload is not available", {}};
+        }
+        ReloadPlan plan;
+        std::vector<std::unique_ptr<Service>> added;
+        try {
+            WatchdogConfig next = loader_();
+            plan = plan_reload(config_, next);
+            for (const ServiceConfig& service : plan.added) {
+                added.push_back(std::make_unique<Service>(service, next_id_++));
+            }
+            for (const ServiceConfig& service : plan.changed) {
+                const RotatingLog probe(service.log);
+                log(LogLevel::Debug, service.name + ": log file " + probe.path().string() + " is writable");
+            }
+            config_ = std::move(next);
+        } catch (const std::exception& error) {
+            log(LogLevel::Error, std::string("reload rejected, configuration unchanged: ") + error.what());
+            return {false, std::string("reload rejected: ") + error.what(), {}};
+        }
+        set_log_level(config_.log_level);
+
+        ControlResponse response{true, "", {}};
+        for (const std::string& name : plan.removed) {
+            if (Service* const service = find(name)) {
+                remove_service(*service, now);
+                response.body.push_back(name + ": removed");
+            }
+        }
+        drop_removed();
+        for (ServiceConfig& config : plan.changed) {
+            if (Service* const service = find(config.name)) {
+                const std::string name = config.name;
+                response.body.push_back(name + ": changed, " + change_service(*service, std::move(config), now));
+            }
+        }
+        for (auto& service : added) {
+            const std::string name = service->cfg.name;
+            response.body.push_back(name + ": added, " + add_service(std::move(service), now));
+        }
+        response.message = "reloaded: " + std::to_string(plan.added.size()) + " added, " +
+                           std::to_string(plan.changed.size()) + " changed, " + std::to_string(plan.removed.size()) +
+                           " removed, " + std::to_string(plan.unchanged) + " unchanged";
+        log(LogLevel::Info, response.message);
+        return response;
+    }
+
+    static void remove_service(Service& service, TimePoint now)
+    {
+        service.removing = true;
+        service.pending.reset();
+        if (has_process(service)) {
+            begin_stop(service, AfterExit::Stop, now);
+        }
+    }
+
+    [[nodiscard]] std::string change_service(Service& service, ServiceConfig config, TimePoint now)
+    {
+        if (has_process(service)) {
+            service.pending = std::move(config);
+            if (service.state == ServiceState::Stopping && service.after_exit == AfterExit::Stop) {
+                return "stopping";  // the operator asked for a stop; do not undo it
+            }
+            begin_stop(service, AfterExit::Restart, now);
+            return "restarting";
+        }
+        adopt(service, std::move(config));
+        if (service.state == ServiceState::Backoff || service.state == ServiceState::Failed) {
+            return start_now(service, now);
+        }
+        return "not running";
+    }
+
+    [[nodiscard]] std::string add_service(std::unique_ptr<Service> added, TimePoint now)
+    {
+        const bool autostart = added->cfg.autostart;
+        if (Service* const leaving = find(added->cfg.name)) {
+            // Removed by an earlier reload, but its old process has not exited yet.
+            leaving->removing = false;
+            leaving->pending = std::move(added->cfg);
+            leaving->after_exit = autostart ? AfterExit::Restart : AfterExit::Stop;
+            return autostart ? "will start after stopping" : "stopping";
+        }
+        services_.push_back(std::move(added));
+        return autostart ? start_now(*services_.back(), now) : "not running";
+    }
+
+    /// Replaces the definition of a service that has no process.
+    static void adopt(Service& service, ServiceConfig config)
+    {
+        try {
+            service.log = RotatingLog(config.log);
+        } catch (const std::exception& error) {
+            log(LogLevel::Error, config.name + ": keeping log file " + service.log.path().string() + ": " +
+                                     error.what());
+        }
+        service.tracker = RestartTracker(config.restart);
+        service.heartbeat = HeartbeatMonitor(config.heartbeat);
+        service.cfg = std::move(config);
+    }
+
+    /// Forgets removed services whose process is gone.
+    void drop_removed()
+    {
+        services_.erase(std::remove_if(services_.begin(), services_.end(),
+                                       [](const auto& service) {
+                                           return service->removing && !has_process(*service);
+                                       }),
+                        services_.end());
+    }
+
+    [[nodiscard]] static bool has_process(const Service& service) noexcept
+    {
+        return service.state == ServiceState::Running || service.state == ServiceState::Stopping;
     }
 
     // ---- output capture ----------------------------------------------------------
@@ -608,6 +743,13 @@ private:
         if (verb == "export") {
             return export_status(request->argument, now);
         }
+        if (verb == "reload") {
+            if (!request->argument.empty()) {
+                return {false, "reload takes no argument", {}};
+            }
+            log(LogLevel::Info, "reload requested via control socket");
+            return reload(now);
+        }
         if (verb == "shutdown") {
             log(LogLevel::Info, "shutdown requested via control socket");
             begin_shutdown(now);
@@ -616,7 +758,9 @@ private:
         if (verb == "start" || verb == "stop" || verb == "restart") {
             return apply_command(verb, request->argument, now);
         }
-        return {false, "unknown command '" + verb + "' (try list, status, export, start, stop, restart, shutdown)", {}};
+        return {false,
+                "unknown command '" + verb + "' (try list, status, export, start, stop, restart, reload, shutdown)",
+                {}};
     }
 
     [[nodiscard]] ControlResponse export_status(const std::string& format_name, TimePoint now) const
@@ -660,8 +804,17 @@ private:
         return response;
     }
 
+    [[nodiscard]] std::string start_now(Service& service, TimePoint now)
+    {
+        start_service(service, now);
+        return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit.value_or("-");
+    }
+
     [[nodiscard]] std::string command_one(const std::string& verb, Service& service, TimePoint now)
     {
+        if (service.removing) {
+            return "being removed";
+        }
         const ServiceState state = service.state;
         if (verb == "start") {
             if (state == ServiceState::Running) {
@@ -671,8 +824,7 @@ private:
                 service.after_exit = AfterExit::Restart;
                 return "will start after stopping";
             }
-            start_service(service, now);
-            return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit.value_or("-");
+            return start_now(service, now);
         }
         if (verb == "stop") {
             if (state == ServiceState::Running || state == ServiceState::Stopping) {
@@ -690,8 +842,7 @@ private:
             begin_stop(service, AfterExit::Restart, now);
             return "restarting";
         }
-        start_service(service, now);
-        return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit.value_or("-");
+        return start_now(service, now);
     }
 
     [[nodiscard]] static ServiceSnapshot take_snapshot(const Service& service, TimePoint now)
@@ -745,14 +896,16 @@ private:
         return it == services_.end() ? nullptr : it->get();
     }
 
-    [[nodiscard]] std::size_t index_of(const Service& service) const noexcept
+    [[nodiscard]] Service* find_id(std::uint32_t id) const noexcept
     {
         const auto it = std::find_if(services_.begin(), services_.end(),
-                                     [&service](const auto& item) { return item.get() == &service; });
-        return static_cast<std::size_t>(it - services_.begin());
+                                     [id](const auto& service) { return service->id == id; });
+        return it == services_.end() ? nullptr : it->get();
     }
 
     WatchdogConfig config_;
+    ConfigLoader loader_;
+    std::uint32_t next_id_{0};
     std::vector<std::unique_ptr<Service>> services_;
     sigset_t previous_mask_{};
     UniqueFd signal_fd_;
@@ -763,7 +916,10 @@ private:
     bool shutting_down_{false};
 };
 
-Supervisor::Supervisor(WatchdogConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
+Supervisor::Supervisor(WatchdogConfig config, ConfigLoader loader)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(loader)))
+{
+}
 
 Supervisor::~Supervisor() = default;
 
