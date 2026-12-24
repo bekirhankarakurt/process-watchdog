@@ -19,8 +19,8 @@
 - **Hung is not the same as alive.** A process that is still in the process table but stuck in a deadlock is caught by heartbeat timeouts and restarted, not just crashes.
 - **No crash storms.** Exponential backoff, a consecutive-restart limit and a "stable run" reset keep a broken service from burning CPU or flooding logs.
 - **Predictable resource envelope.** `setrlimit` limits (CPU, memory, files, core, processes) are applied in the child before `exec`.
-- **Small and auditable.** ~3.4k lines of C++17 (including headers), no third-party dependencies, single-threaded `epoll` + `signalfd` loop — suitable for embedded Linux targets and ground stations as well as dev machines.
-- **Operable.** `pwctl` lists, starts, stops and restarts services over a UNIX control socket; output is captured into rotating log files.
+- **Small and auditable.** ~4.3k lines of C++17 (including headers), no third-party dependencies, single-threaded `epoll` + `signalfd` loop — suitable for embedded Linux targets and ground stations as well as dev machines.
+- **Operable.** `pwctl` lists, starts, stops and restarts services over a UNIX control socket; `SIGHUP` applies configuration changes without touching unchanged services; output is captured into rotating log files.
 
 ## Quick start (60 seconds)
 
@@ -67,7 +67,7 @@ Install with `cmake --install build --prefix /usr/local`.
 | `-l, --log-level LEVEL` | Override `log_level`: `debug`, `info`, `warning`, `error`. |
 | `-V, --version` / `-h, --help` | Version / usage. |
 
-`pwatchd` runs in the foreground and logs to stderr. `SIGTERM`/`SIGINT` (or `pwctl shutdown`) stop all services gracefully and exit 0.
+`pwatchd` runs in the foreground and logs to stderr. `SIGTERM`/`SIGINT` (or `pwctl shutdown`) stop all services gracefully and exit 0. `SIGHUP` (or `pwctl reload`) re-reads the configuration file.
 
 ### `pwctl` — the client
 
@@ -79,6 +79,7 @@ Install with `cmake --install build --prefix /usr/local`.
 | `pwctl start NAME\|all` | Start a stopped/exited/failed service (resets the restart counter) |
 | `pwctl stop NAME\|all` | Send `stop_signal`, escalate to `SIGKILL` after `stop_timeout` |
 | `pwctl restart NAME\|all` | Stop and start again |
+| `pwctl reload` | Re-read the configuration file and apply the differences |
 | `pwctl shutdown` | Stop everything and terminate `pwatchd` |
 | `pwctl beat [NAME]` | Send one heartbeat (used *inside* a supervised service) |
 
@@ -117,6 +118,23 @@ command = /usr/bin/app --flag "quoted arg" # split like a shell, never run throu
 | `limit_cpu` `limit_nofile` `limit_as` `limit_core` `limit_nproc` `limit_fsize` | unset | `setrlimit` soft = hard; sizes accept `K/M/G`, CPU accepts durations |
 
 Durations: `250ms`, `5s`, `2m`, `1h` (bare number = seconds). Unknown keys are errors, so typos are caught by `--check`.
+
+### Reloading the configuration
+
+`pwctl reload` (reports what happened) or `kill -HUP <pid>` (result only in the `pwatchd` log) compares the file with the active configuration, service by service:
+
+| Service in the new file | Effect |
+|---|---|
+| Unchanged | Not touched: same process, counters and heartbeat deadline |
+| Changed, process running | Stopped with the *old* `stop_signal`/`stop_timeout`, then started with the new definition |
+| Changed, in `backoff` or `failed` | Started immediately with a fresh restart counter |
+| Changed, `stopped` or `exited` | New definition is used on the next start |
+| Added | Started if `autostart` is on |
+| Missing | Stopped, then dropped from `pwctl list` |
+
+- A rejected reload changes nothing: the file is parsed and the log files of added and changed services are opened before any service is touched. `pwctl reload` then exits 1 with the reason.
+- `control_socket`, `heartbeat_socket` and `heartbeat_udp` cannot change; such a file is rejected until `pwatchd` is restarted. `log_level` applies at once unless `-l` was given; changing only `autostart` does not restart a service.
+- Stops are not awaited before added services start. If a new service needs a port held by a removed one, its restart backoff has to cover the gap.
 
 ### Recipes
 
@@ -165,7 +183,9 @@ log_max_files = 3
 # /etc/systemd/system/pwatchd.service
 [Service]
 ExecStart=/usr/local/bin/pwatchd -c /etc/pwatchd/watchdog.ini
+ExecReload=/usr/local/bin/pwctl -s /run/pwatchd/ctl.sock reload
 User=pwatchd
+RuntimeDirectory=pwatchd
 Restart=on-failure
 KillMode=mixed
 ```
@@ -211,8 +231,8 @@ A file is only as fresh as the last export: if `pwatchd` is down, `pwctl` exits 
  ┌──────────────────────────── pwatchd (single thread) ───────────────────────────┐
  │  epoll_wait(timeout = nearest deadline)                                        │
  │    ├─ signalfd: SIGCHLD → waitpid(WNOHANG) loop → on_exit → RestartTracker     │
- │    │            SIGTERM/SIGINT → graceful shutdown                             │
- │    ├─ control fd → list/status/export/start/stop/restart/shutdown              │
+ │    │            SIGTERM/SIGINT → graceful shutdown · SIGHUP → reload           │
+ │    ├─ control fd → list/status/export/start/stop/restart/reload/shutdown       │
  │    ├─ heartbeat fds → token check → HeartbeatMonitor.beat()                    │
  │    └─ child pipes (stdout+stderr) → RotatingLog                                │
  │  timers: backoff expiry → spawn · stop timeout → SIGKILL · heartbeat → stop    │
@@ -231,6 +251,7 @@ A file is only as fresh as the last export: if `pwatchd` is down, `pwctl` exits 
 |---|---|
 | `ini`, `config` | Strict INI parsing with line numbers, validation, path resolution |
 | `restart` | Pure policy + backoff logic (unit-tested without processes) |
+| `reload` | Pure comparison of two configurations (unit-tested without processes) |
 | `heartbeat` | Wire format, per-start tokens, deadline tracking, senders |
 | `process` | `fork`/`execvpe` with rlimits, process groups, exit-status decoding |
 | `rotating_log` | Size-based rotation at line boundaries, optional timestamps |
@@ -244,7 +265,7 @@ A file is only as fresh as the last export: if `pwatchd` is down, `pwctl` exits 
 - *Process groups.* Each child leads its own group and signals go to `-pid`, so shells and their sub-processes are stopped together. A child that calls `setsid()` escapes this — use `stop_signal` handling in the child.
 - *Heartbeat tokens.* A fresh 64-bit token per start means a stale instance (or a stray script) cannot keep a new instance "alive". It is an integrity check, not authentication — keep UDP on loopback.
 - *Logs are written by the supervisor,* not by the child, so rotation is safe and the child needs no logging code; the trade-off is one copy through a pipe.
-- *No config reload.* `SIGHUP` is ignored deliberately; restart `pwatchd` for config changes (see roadmap).
+- *Reload restarts what changed.* Any changed key restarts that service, even one that could be swapped live, so the running process always matches one definition in the file.
 
 ## Protocols
 
@@ -256,6 +277,7 @@ A file is only as fresh as the last export: if `pwatchd` is down, `pwctl` exits 
 | `status NAME` | `OK` + one record |
 | `export json\|prometheus` | `OK` + the document |
 | `start\|stop\|restart NAME\|all` | `OK` + `name: started\|stopping\|restarting\|already running\|not running\|…` |
+| `reload` | `OK reloaded: N added, …` + `name: added\|changed\|removed…` per affected service |
 | `shutdown` | `OK shutting down` |
 | anything invalid | `ERR <reason>` |
 
@@ -275,7 +297,7 @@ Record = tab-separated `key=value`: `name`, `state` (`stopped running stopping b
 ## Testing
 
 ```bash
-ctest --test-dir build --output-on-failure -j        # 10 unit suites + 18 integration scenarios
+ctest --test-dir build --output-on-failure -j        # 11 unit suites + 21 integration scenarios
 ctest --test-dir build -L integration                # only end-to-end scenarios
 ./build/tests/integration_tests heartbeat_timeout_restarts build/pwatchd build/tests/pw-crasher build/pwctl
 ```
@@ -324,7 +346,7 @@ process-watchdog/
 - [x] UNIX-socket and UDP heartbeats with per-start tokens
 - [x] Resource limits, rotating log capture, SIGKILL escalation
 - [x] Control socket + `pwctl`, `--check` dry run
-- [ ] Configuration reload on `SIGHUP` (add/remove/changed services)
+- [x] Configuration reload on `SIGHUP` or `pwctl reload` (added, removed and changed services)
 - [ ] Service dependencies and start ordering
 - [ ] cgroup v2 limits (memory.max, cpu.max) as an alternative to `setrlimit`
 - [ ] Privilege dropping per service (`user`, `group`)
