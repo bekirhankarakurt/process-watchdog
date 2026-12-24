@@ -1,4 +1,4 @@
-set(PW_UNIT_SUITES util ini config restart heartbeat rotating_log process control)
+set(PW_UNIT_SUITES util ini config restart heartbeat rotating_log process control status_export)
 
 foreach(suite IN LISTS PW_UNIT_SUITES)
     add_executable(test_${suite} unit/test_${suite}.cpp)

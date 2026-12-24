@@ -54,6 +54,7 @@ add_library(pwcore STATIC
     src/restart.cpp
     src/rotating_log.cpp
     src/socket.cpp
+    src/status_export.cpp
     src/supervisor.cpp
     src/util.cpp)
 target_include_directories(pwcore PUBLIC

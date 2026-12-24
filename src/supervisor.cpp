@@ -8,6 +8,7 @@
 #include "pw/restart.hpp"
 #include "pw/rotating_log.hpp"
 #include "pw/socket.hpp"
+#include "pw/status_export.hpp"
 
 #include <fcntl.h>
 #include <sys/epoll.h>
@@ -95,7 +96,8 @@ struct Service {
     std::optional<TimePoint> wake_at;
     AfterExit after_exit{AfterExit::Evaluate};
     bool heartbeat_kill{false};
-    std::string last_exit{"-"};
+    std::optional<std::string> last_exit;
+    std::optional<ExitStatus> last_status;
 };
 
 }  // namespace
@@ -301,10 +303,12 @@ private:
 
         const bool heartbeat_kill = std::exchange(service.heartbeat_kill, false);
         const bool failed = heartbeat_kill || !status.success();
-        service.last_exit = status.describe() + (heartbeat_kill ? " after heartbeat timeout" : "");
+        const std::string description = status.describe() + (heartbeat_kill ? " after heartbeat timeout" : "");
+        service.last_exit = description;
+        service.last_status = status;
         const Millis uptime = elapsed(service.started_at, now);
         log(failed && service.after_exit == AfterExit::Evaluate ? LogLevel::Warning : LogLevel::Info,
-            service.cfg.name + ": exited (" + service.last_exit + ") after " + format_duration(uptime));
+            service.cfg.name + ": exited (" + description + ") after " + format_duration(uptime));
 
         if (shutting_down_) {
             service.state = ServiceState::Stopped;
@@ -389,7 +393,8 @@ private:
             service.pid = spawn_process(spec);
         } catch (const SpawnError& error) {
             service.last_exit = error.what();
-            log(LogLevel::Error, service.cfg.name + ": " + service.last_exit);
+            service.last_status.reset();
+            log(LogLevel::Error, service.cfg.name + ": " + error.what());
             write_log(service, std::string("[pwatchd] ") + error.what() + "\n");
             apply_policy(service, true, Millis{0}, now);
             return;
@@ -600,6 +605,9 @@ private:
             }
             return {true, "", {describe(*service, now)}};
         }
+        if (verb == "export") {
+            return export_status(request->argument, now);
+        }
         if (verb == "shutdown") {
             log(LogLevel::Info, "shutdown requested via control socket");
             begin_shutdown(now);
@@ -608,7 +616,23 @@ private:
         if (verb == "start" || verb == "stop" || verb == "restart") {
             return apply_command(verb, request->argument, now);
         }
-        return {false, "unknown command '" + verb + "' (try list, status, start, stop, restart, shutdown)", {}};
+        return {false, "unknown command '" + verb + "' (try list, status, export, start, stop, restart, shutdown)", {}};
+    }
+
+    [[nodiscard]] ControlResponse export_status(const std::string& format_name, TimePoint now) const
+    {
+        const std::optional<ExportFormat> format = parse_export_format(format_name);
+        if (!format) {
+            return {false, "export needs a format: json or prometheus", {}};
+        }
+        std::vector<ServiceSnapshot> snapshots;
+        snapshots.reserve(services_.size());
+        for (const auto& service : services_) {
+            snapshots.push_back(take_snapshot(*service, now));
+        }
+        std::string document = render_status(*format, snapshots);
+        document.pop_back();  // format_response() terminates every body line itself
+        return {true, "", {std::move(document)}};
     }
 
     [[nodiscard]] ControlResponse apply_command(const std::string& verb, const std::string& target, TimePoint now)
@@ -648,7 +672,7 @@ private:
                 return "will start after stopping";
             }
             start_service(service, now);
-            return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit;
+            return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit.value_or("-");
         }
         if (verb == "stop") {
             if (state == ServiceState::Running || state == ServiceState::Stopping) {
@@ -667,32 +691,49 @@ private:
             return "restarting";
         }
         start_service(service, now);
-        return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit;
+        return service.state == ServiceState::Running ? "started" : "start failed: " + service.last_exit.value_or("-");
+    }
+
+    [[nodiscard]] static ServiceSnapshot take_snapshot(const Service& service, TimePoint now)
+    {
+        ServiceSnapshot result;
+        result.name = service.cfg.name;
+        result.state = service.state;
+        result.restarts = service.restarts;
+        result.policy = service.cfg.restart.policy;
+        result.last_exit = service.last_exit;
+        result.last_status = service.last_status;
+        result.log = service.log.path().string();
+        if (service.state == ServiceState::Running || service.state == ServiceState::Stopping) {
+            result.pid = service.pid;
+            result.uptime = elapsed(service.started_at, now);
+            if (const auto last = service.heartbeat.last_beat(); last && service.cfg.heartbeat.enabled()) {
+                result.heartbeat_age = elapsed(*last, now);
+            }
+        }
+        if (service.state == ServiceState::Backoff && service.wake_at) {
+            result.next_restart = std::max(Millis{0}, elapsed(now, *service.wake_at));
+        }
+        return result;
     }
 
     [[nodiscard]] static std::string describe(const Service& service, TimePoint now)
     {
-        const bool alive = service.state == ServiceState::Running || service.state == ServiceState::Stopping;
-        std::string heartbeat = "-";
-        if (service.cfg.heartbeat.enabled()) {
-            const auto last = service.heartbeat.last_beat();
-            heartbeat = last && alive ? format_duration(elapsed(*last, now)) : "none";
-        }
-        std::string next = "-";
-        if (service.state == ServiceState::Backoff && service.wake_at) {
-            next = format_duration(std::max(Millis{0}, elapsed(now, *service.wake_at)));
-        }
+        const ServiceSnapshot current = take_snapshot(service, now);
+        const auto duration_or = [](const std::optional<Millis>& duration, const char* fallback) {
+            return duration ? format_duration(*duration) : std::string(fallback);
+        };
         const Fields fields{
-            {"name", service.cfg.name},
-            {"state", std::string(to_string(service.state))},
-            {"pid", alive ? std::to_string(service.pid) : "-"},
-            {"restarts", std::to_string(service.restarts)},
-            {"uptime", alive ? format_duration(elapsed(service.started_at, now)) : "-"},
-            {"heartbeat", heartbeat},
-            {"next_restart", next},
-            {"policy", std::string(to_string(service.cfg.restart.policy))},
-            {"last_exit", service.last_exit},
-            {"log", service.log.path().string()},
+            {"name", current.name},
+            {"state", std::string(to_string(current.state))},
+            {"pid", current.pid ? std::to_string(*current.pid) : "-"},
+            {"restarts", std::to_string(current.restarts)},
+            {"uptime", duration_or(current.uptime, "-")},
+            {"heartbeat", duration_or(current.heartbeat_age, service.cfg.heartbeat.enabled() ? "none" : "-")},
+            {"next_restart", duration_or(current.next_restart, "-")},
+            {"policy", std::string(to_string(current.policy))},
+            {"last_exit", current.last_exit.value_or("-")},
+            {"log", current.log},
         };
         return format_fields(fields);
     }
