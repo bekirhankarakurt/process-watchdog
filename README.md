@@ -75,13 +75,14 @@ Install with `cmake --install build --prefix /usr/local`.
 |---|---|
 | `pwctl list` | Table of all services: state, pid, restarts, uptime, heartbeat age, last exit |
 | `pwctl status NAME` | All fields of one service |
+| `pwctl export json\|prometheus` | Machine-readable status of all services (see recipe 6) |
 | `pwctl start NAME\|all` | Start a stopped/exited/failed service (resets the restart counter) |
 | `pwctl stop NAME\|all` | Send `stop_signal`, escalate to `SIGKILL` after `stop_timeout` |
 | `pwctl restart NAME\|all` | Stop and start again |
 | `pwctl shutdown` | Stop everything and terminate `pwatchd` |
 | `pwctl beat [NAME]` | Send one heartbeat (used *inside* a supervised service) |
 
-Options: `-s PATH` control socket (default `$PW_CONTROL_SOCKET` or `/tmp/pwatchd.sock`), `-t DURATION` timeout, `--raw` protocol output. Exit codes: `0` ok, `1` rejected, `2` usage, `3` cannot connect.
+Options: `-s PATH` control socket (default `$PW_CONTROL_SOCKET` or `/tmp/pwatchd.sock`), `-t DURATION` timeout, `--raw` protocol output, `-o FILE` write an export to a file (temporary file + rename) instead of stdout. Exit codes: `0` ok, `1` rejected, `2` usage, `3` cannot connect, `4` output file not written.
 
 ### Configuration reference
 
@@ -176,6 +177,31 @@ pwctl --raw list | grep -q 'state=failed' && echo "ALERT: failed services"
 for s in api worker; do pwctl restart "$s"; sleep 5; done
 ```
 
+**6. Monitoring with Prometheus or JSON** — no extra network port; the export goes through the control socket
+
+```bash
+# Prometheus: refresh a file for node_exporter's textfile collector (cron or a systemd timer)
+pwctl -o /var/lib/node_exporter/textfile_collector/pwatchd.prom export prometheus
+# JSON: names of all services that are not up
+pwctl export json | jq -r '.services[] | select(.up | not) | .name'
+```
+
+| Metric (label `service`) | Type | Meaning |
+|---|---|---|
+| `pwatchd_services` (no label) | gauge | Number of configured services |
+| `pwatchd_service_up` | gauge | `1` while a process exists |
+| `pwatchd_service_state` (plus label `state`) | gauge | `1` for the current state, `0` for the others |
+| `pwatchd_service_pid` | gauge | Process ID, while up |
+| `pwatchd_service_restarts_total` | counter | Automatic restarts since `pwatchd` started |
+| `pwatchd_service_uptime_seconds` | gauge | Age of the current process, while up |
+| `pwatchd_service_heartbeat_age_seconds` | gauge | Time since the last heartbeat, once one arrived |
+| `pwatchd_service_next_restart_seconds` | gauge | Remaining delay in state `backoff` |
+| `pwatchd_service_last_exit_code` / `…_last_exit_signal` | gauge | How the last process ended (one of the two) |
+
+The JSON document is `{"services":[…]}`; each object has `name`, `state`, `up`, `pid`, `restarts`, `uptime_seconds`, `heartbeat_age_seconds`, `next_restart_seconds`, `policy`, `last_exit`, `last_exit_code`, `last_exit_signal` and `log`. Values that do not apply are `null`.
+
+A file is only as fresh as the last export: if `pwatchd` is down, `pwctl` exits 3 and leaves the old file in place, so also alert on `node_textfile_mtime_seconds`.
+
 ## Architecture
 
 ```
@@ -186,7 +212,7 @@ for s in api worker; do pwctl restart "$s"; sleep 5; done
  │  epoll_wait(timeout = nearest deadline)                                        │
  │    ├─ signalfd: SIGCHLD → waitpid(WNOHANG) loop → on_exit → RestartTracker     │
  │    │            SIGTERM/SIGINT → graceful shutdown                             │
- │    ├─ control fd → list/status/start/stop/restart/shutdown                     │
+ │    ├─ control fd → list/status/export/start/stop/restart/shutdown              │
  │    ├─ heartbeat fds → token check → HeartbeatMonitor.beat()                    │
  │    └─ child pipes (stdout+stderr) → RotatingLog                                │
  │  timers: backoff expiry → spawn · stop timeout → SIGKILL · heartbeat → stop    │
@@ -208,6 +234,7 @@ for s in api worker; do pwctl restart "$s"; sleep 5; done
 | `heartbeat` | Wire format, per-start tokens, deadline tracking, senders |
 | `process` | `fork`/`execvpe` with rlimits, process groups, exit-status decoding |
 | `rotating_log` | Size-based rotation at line boundaries, optional timestamps |
+| `status_export`, `atomic_file` | JSON / Prometheus rendering, atomic file replacement |
 | `control`, `socket` | Line protocol, RAII socket helpers |
 | `supervisor` | The `epoll`/`signalfd` event loop and state machine |
 
@@ -227,6 +254,7 @@ for s in api worker; do pwctl restart "$s"; sleep 5; done
 |---|---|
 | `list` | `OK N services` + one record per service |
 | `status NAME` | `OK` + one record |
+| `export json\|prometheus` | `OK` + the document |
 | `start\|stop\|restart NAME\|all` | `OK` + `name: started\|stopping\|restarting\|already running\|not running\|…` |
 | `shutdown` | `OK shutting down` |
 | anything invalid | `ERR <reason>` |
@@ -247,7 +275,7 @@ Record = tab-separated `key=value`: `name`, `state` (`stopped running stopping b
 ## Testing
 
 ```bash
-ctest --test-dir build --output-on-failure -j        # 8 unit suites + 17 integration scenarios
+ctest --test-dir build --output-on-failure -j        # 10 unit suites + 18 integration scenarios
 ctest --test-dir build -L integration                # only end-to-end scenarios
 ./build/tests/integration_tests heartbeat_timeout_restarts build/pwatchd build/tests/pw-crasher build/pwctl
 ```
@@ -300,7 +328,7 @@ process-watchdog/
 - [ ] Service dependencies and start ordering
 - [ ] cgroup v2 limits (memory.max, cpu.max) as an alternative to `setrlimit`
 - [ ] Privilege dropping per service (`user`, `group`)
-- [ ] Prometheus/JSON status export
+- [x] Prometheus/JSON status export (`pwctl export`)
 
 ## License
 
