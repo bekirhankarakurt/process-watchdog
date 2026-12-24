@@ -52,6 +52,7 @@ add_library(pwcore STATIC
     src/ini.cpp
     src/logger.cpp
     src/process.cpp
+    src/reload.cpp
     src/restart.cpp
     src/rotating_log.cpp
     src/socket.cpp
