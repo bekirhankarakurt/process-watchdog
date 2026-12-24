@@ -45,6 +45,7 @@ endif()
 configure_file(cmake/version.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/pw/version.hpp @ONLY)
 
 add_library(pwcore STATIC
+    src/atomic_file.cpp
     src/config.cpp
     src/control.cpp
     src/heartbeat.cpp
