@@ -18,6 +18,7 @@ namespace {
 constexpr std::string_view usage_text = R"(Usage: pwatchd -c FILE [options]
 
 Supervise the services listed in an INI configuration file.
+SIGHUP reloads the file; SIGTERM and SIGINT stop all services and exit.
 
 Options:
   -c, --config FILE      configuration file (required)
@@ -142,6 +143,16 @@ void print_summary(const pw::WatchdogConfig& config)
     return std::nullopt;
 }
 
+/// Reads the configuration file and applies command-line overrides.
+[[nodiscard]] pw::WatchdogConfig load(const Options& options)
+{
+    pw::WatchdogConfig config = pw::load_config(options.config);
+    if (options.level) {
+        config.log_level = *options.level;
+    }
+    return config;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -152,17 +163,14 @@ int main(int argc, char** argv)
         if (const auto code = parse_arguments(args, options)) {
             return *code;
         }
-        pw::WatchdogConfig config = pw::load_config(options.config);
-        if (options.level) {
-            config.log_level = *options.level;
-        }
+        pw::WatchdogConfig config = load(options);
         if (options.check) {
             print_summary(config);
             return 0;
         }
         pw::log(pw::LogLevel::Info, "pwatchd " + std::string(pw::version) + " supervising " +
                                         std::to_string(config.services.size()) + " service(s)");
-        pw::Supervisor supervisor(std::move(config));
+        pw::Supervisor supervisor(std::move(config), [options] { return load(options); });
         return supervisor.run();
     } catch (const pw::ConfigError& error) {
         std::cerr << "pwatchd: config error: " << error.what() << "\n";
