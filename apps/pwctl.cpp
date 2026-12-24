@@ -1,5 +1,6 @@
 // pwctl - control client for pwatchd.
 
+#include "pw/atomic_file.hpp"
 #include "pw/config.hpp"
 #include "pw/control.hpp"
 #include "pw/heartbeat.hpp"
@@ -24,6 +25,7 @@ constexpr std::string_view usage_text = R"(Usage: pwctl [options] COMMAND [SERVI
 Commands:
   list                    table of all services
   status SERVICE          detailed status of one service
+  export json|prometheus  machine-readable status of all services
   start SERVICE|all       start a stopped, exited or failed service
   stop SERVICE|all        stop a service (stop signal, then SIGKILL)
   restart SERVICE|all     stop and start again, resetting the restart counter
@@ -33,19 +35,23 @@ Commands:
 Options:
   -s, --socket PATH       control socket (default: $PW_CONTROL_SOCKET or /tmp/pwatchd.sock)
   -t, --timeout DURATION  request timeout (default: 5s)
+  -o, --output FILE       write the export to FILE atomically instead of stdout
       --raw               print raw protocol records
   -V, --version           print version and exit
   -h, --help              show this help
 
-Exit status: 0 success, 1 request rejected, 2 usage error, 3 connection failure.
+Exit status: 0 success, 1 request rejected, 2 usage error, 3 connection failure,
+4 output file not written.
 )";
 
 constexpr int exit_rejected = 1;
 constexpr int exit_usage = 2;
 constexpr int exit_connection = 3;
+constexpr int exit_output = 4;
 
 struct Options {
     std::string socket;
+    std::string output;
     pw::Millis timeout{5000};
     bool raw{false};
     std::vector<std::string> words;
@@ -133,6 +139,26 @@ void print_status(const std::string& line)
     return 0;
 }
 
+/// Prints an exported document or writes it to the requested file.
+[[nodiscard]] int deliver_export(const std::vector<std::string>& body, const std::string& output)
+{
+    std::string document;
+    for (const std::string& line : body) {
+        document += line + "\n";
+    }
+    if (output.empty()) {
+        std::cout << document;
+        return 0;
+    }
+    try {
+        pw::write_file_atomic(output, document);
+    } catch (const std::system_error& error) {
+        std::cerr << "pwctl: " << error.what() << "\n";
+        return exit_output;
+    }
+    return 0;
+}
+
 /// Parses arguments; returns an exit code when the program should stop.
 [[nodiscard]] std::optional<int> parse_arguments(const std::vector<std::string_view>& args, Options& options)
 {
@@ -148,7 +174,8 @@ void print_status(const std::string& line)
         }
         if (arg == "--raw") {
             options.raw = true;
-        } else if (arg == "-s" || arg == "--socket" || arg == "-t" || arg == "--timeout") {
+        } else if (arg == "-s" || arg == "--socket" || arg == "-t" || arg == "--timeout" ||
+                   arg == "-o" || arg == "--output") {
             if (i + 1 >= args.size()) {
                 std::cerr << "pwctl: " << arg << " needs a value\n";
                 return exit_usage;
@@ -156,6 +183,12 @@ void print_status(const std::string& line)
             const std::string_view value = args[++i];
             if (arg == "-s" || arg == "--socket") {
                 options.socket = std::string(value);
+            } else if (arg == "-o" || arg == "--output") {
+                if (value.empty()) {
+                    std::cerr << "pwctl: " << arg << " needs a file name\n";
+                    return exit_usage;
+                }
+                options.output = std::string(value);
             } else {
                 const auto timeout = pw::parse_duration(value);
                 if (!timeout || timeout->count() == 0) {
@@ -173,6 +206,10 @@ void print_status(const std::string& line)
     }
     if (options.words.empty() || options.words.size() > 2) {
         std::cerr << usage_text;
+        return exit_usage;
+    }
+    if (!options.output.empty() && options.words.front() != "export") {
+        std::cerr << "pwctl: --output is only valid with export\n";
         return exit_usage;
     }
     if (options.socket.empty()) {
@@ -195,6 +232,9 @@ void print_status(const std::string& line)
     if (!response.ok) {
         std::cerr << "pwctl: " << response.message << "\n";
         return exit_rejected;
+    }
+    if (verb == "export") {
+        return deliver_export(response.body, options.output);
     }
     if (options.raw) {
         for (const std::string& line : response.body) {

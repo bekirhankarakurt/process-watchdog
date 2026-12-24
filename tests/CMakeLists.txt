@@ -1,4 +1,4 @@
-set(PW_UNIT_SUITES util ini config restart heartbeat rotating_log process control status_export)
+set(PW_UNIT_SUITES util ini config restart heartbeat rotating_log process control status_export atomic_file)
 
 foreach(suite IN LISTS PW_UNIT_SUITES)
     add_executable(test_${suite} unit/test_${suite}.cpp)
@@ -33,7 +33,8 @@ set(PW_INTEGRATION_SCENARIOS
     resource_limits_applied
     missing_binary_fails
     shutdown_stops_children
-    pwctl_cli)
+    pwctl_cli
+    status_export)
 
 foreach(scenario IN LISTS PW_INTEGRATION_SCENARIOS)
     add_test(NAME integration.${scenario}

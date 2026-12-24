@@ -533,6 +533,60 @@ heartbeat_timeout = 500ms
     CHECK_EQ(run_capture({binaries().pwctl, "beat"}, {"PW_SERVICE=", "PW_HEARTBEAT_TOKEN="}).first.value, 2);
 }
 
+TEST_CASE(status_export)
+{
+    const Watchdog watchdog(R"(
+[service:steady]
+command = {crasher} hang
+
+[service:crashy]
+command = {crasher} exit:3
+max_restarts = 1
+backoff_initial = 20ms
+backoff_max = 20ms
+
+[service:ghost]
+command = /nonexistent/pro\"gram
+restart = never
+
+[service:idle]
+command = {crasher} hang
+autostart = false
+)");
+    watchdog.expect_state("steady", "running", 5s);
+    watchdog.expect_state("crashy", "failed", 10s);
+    const std::string socket = watchdog.socket().string();
+    const std::string pid = watchdog.field("steady", "pid");
+
+    const auto [json_status, json] = run_capture({binaries().pwctl, "-s", socket, "export", "json"});
+    CHECK(json_status.success());
+    CHECK_EQ(count_occurrences(json, "{\"name\":"), 4U);
+    CHECK(contains(json, "{\"name\":\"steady\",\"state\":\"running\",\"up\":true,\"pid\":" + pid + ",\"restarts\":0,"));
+    CHECK(contains(json, "{\"name\":\"crashy\",\"state\":\"failed\",\"up\":false,\"pid\":null,\"restarts\":1,"));
+    CHECK(contains(json, "\"last_exit\":\"exit 3\",\"last_exit_code\":3,"));
+    CHECK(contains(json, "/nonexistent/pro\\\"gram"));
+    CHECK(contains(json, "{\"name\":\"idle\",\"state\":\"stopped\",\"up\":false,\"pid\":null,"));
+
+    const fs::path target = watchdog.dir() / "pwatchd.prom";
+    const auto [file_status, file_output] =
+        run_capture({binaries().pwctl, "-s", socket, "-o", target.string(), "export", "prometheus"});
+    CHECK(file_status.success());
+    CHECK_EQ(file_output, "");
+    const std::string metrics = read_file(target);
+    CHECK(contains(metrics, "pwatchd_services 4\n"));
+    CHECK(contains(metrics, "pwatchd_service_up{service=\"steady\"} 1\n"));
+    CHECK(contains(metrics, "pwatchd_service_pid{service=\"steady\"} " + pid + "\n"));
+    CHECK(contains(metrics, "pwatchd_service_restarts_total{service=\"crashy\"} 1\n"));
+    CHECK(contains(metrics, "pwatchd_service_last_exit_code{service=\"crashy\"} 3\n"));
+    CHECK(!contains(metrics, "pwatchd_service_last_exit_code{service=\"ghost\"}"));
+
+    CHECK_EQ(run_capture({binaries().pwctl, "-s", socket, "export"}).first.value, 1);
+    CHECK_EQ(run_capture({binaries().pwctl, "-s", socket, "export", "xml"}).first.value, 1);
+    CHECK_EQ(run_capture({binaries().pwctl, "-s", socket, "-o", target.string(), "list"}).first.value, 2);
+    const std::string unwritable = (watchdog.dir() / "missing" / "out.json").string();
+    CHECK_EQ(run_capture({binaries().pwctl, "-s", socket, "-o", unwritable, "export", "json"}).first.value, 4);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
