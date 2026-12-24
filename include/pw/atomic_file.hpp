@@ -9,7 +9,7 @@ namespace pw {
 
 /// Writes @p content to a temporary file next to @p path and renames it over @p path.
 ///
-/// The mode of a new file follows the umask. On failure the previous content is
+/// The file gets mode 0644, reduced by the umask. On failure the previous content is
 /// kept and the temporary file is removed. Data is not synced to disk.
 /// @throws std::system_error on I/O failure or if @p path is not a regular file.
 void write_file_atomic(const std::filesystem::path& path, std::string_view content);

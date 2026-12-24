@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 class TemporaryFile {
 public:
     explicit TemporaryFile(fs::path path)
-        : path_(std::move(path)), fd_(::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666))
+        : path_(std::move(path)), fd_(::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644))
     {
         if (!fd_.valid()) {
             throw file_error(errno, "create", path_);
