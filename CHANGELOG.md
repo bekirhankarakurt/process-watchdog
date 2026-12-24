@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `pwctl export json|prometheus`: machine-readable status of all services through the
   control socket, optionally written atomically to a file with `--output`.
+- Configuration reload on `SIGHUP` or `pwctl reload`: added services are started, removed
+  ones stopped and changed ones restarted, while unchanged services keep running. An
+  invalid file is rejected as a whole.
+
+### Changed
+- `SIGHUP` is no longer ignored by `pwatchd`.
 
 ## [1.0.0] - 2026-11-04
 
